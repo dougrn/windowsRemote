@@ -1,0 +1,14 @@
+# Configuração local (contém o token de autenticação)
+config.json
+
+# Binários compilados
+wrserver.exe
+*.exe
+
+# Logs locais
+wrserver.log
+*.log
+
+# Cache Python
+__pycache__/
+*.py[cod]

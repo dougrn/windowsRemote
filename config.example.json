@@ -1,0 +1,13 @@
+{
+  "listen": "127.0.0.1:9736",
+  "token": "",
+  "allow_ips": [],
+  "shell": "pwsh",
+  "shell_args": [
+    "-NoLogo",
+    "-NoProfile",
+    "-NonInteractive"
+  ],
+  "max_output_bytes": 10485760,
+  "log_file": "wrserver.log"
+}
