@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/cover.png" alt="windowsRemote" width="100%" />
+</p>
+
 # windowsRemote (`wrserver`)
 
 ![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)
