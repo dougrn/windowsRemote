@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.3.0] - 2026-12-20
+
+### Adicionado
+- **API HTTP opcional (`http_listen`, padrão `127.0.0.1:9737`)** compartilhando a
+  mesma sessão de shell persistente do servidor TCP:
+  - `GET /health` (público, retorna apenas `{"ok":true}`).
+  - `GET /ping`, `GET /info`, `POST /exec` e `POST /kill` (autenticação obrigatória
+    via `Authorization: Bearer <token>` ou `X-WR-Token`, `allow_ips` e rate-limit).
+- **Flag `-http-listen`** para sobrescrever o endereço HTTP (ou `off` para desabilitar).
+- **Fallback automático de shell** (`pwsh` → `powershell` → `cmd`) quando o
+  executável configurado não está no `PATH`, ajustando argumentos automaticamente
+  (`defaultArgsForShell` garante `["/Q"]` para `cmd.exe`).
+- Novos testes em `main_test.go`: `TestDefaultArgsForShell` e `TestHTTPHandlerAuthAndExec`.
+
 ## [1.2.0] - 2026-12-20
 
 ### Adicionado

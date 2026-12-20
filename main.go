@@ -40,6 +40,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -66,6 +67,7 @@ func stripANSI(s string) string {
 
 type Config struct {
 	Listen         string   `json:"listen"`
+	HTTPListen     string   `json:"http_listen"`
 	Token          string   `json:"token"`
 	AllowIPs       []string `json:"allow_ips"`
 	Shell          string   `json:"shell"`
@@ -77,6 +79,7 @@ type Config struct {
 func defaultConfig() Config {
 	return Config{
 		Listen:         "127.0.0.1:9736",
+		HTTPListen:     "127.0.0.1:9737",
 		Token:          "",
 		AllowIPs:       []string{},
 		Shell:          "pwsh",
@@ -230,6 +233,54 @@ func newShellSession(cfg Config) (*shellSession, error) {
 	return s, nil
 }
 
+// resolveShell returns a runnable shell and matching default args. If the
+// requested shell is not found in PATH, it falls back across pwsh ->
+// powershell -> cmd so servers without PowerShell 7 still start cleanly.
+func resolveShell(shell string, args []string) (resolvedShell string, resolvedArgs []string, fellBack bool, err error) {
+	if _, lookErr := exec.LookPath(shell); lookErr == nil {
+		return shell, defaultArgsForShell(shell, args), false, nil
+	}
+	base := strings.ToLower(filepath.Base(shell))
+	var candidates []string
+	switch base {
+	case "pwsh", "pwsh.exe":
+		candidates = []string{"powershell", "cmd"}
+	case "powershell", "powershell.exe":
+		candidates = []string{"cmd"}
+	default:
+		return shell, args, false, fmt.Errorf("shell %q not found in PATH", shell)
+	}
+	for _, cand := range candidates {
+		if _, lookErr := exec.LookPath(cand); lookErr == nil {
+			return cand, defaultArgsForShell(cand, nil), true, nil
+		}
+	}
+	return shell, args, false, fmt.Errorf("shell %q not found in PATH (tried fallback: %s)", shell, strings.Join(candidates, ", "))
+}
+
+func defaultArgsForShell(shell string, args []string) []string {
+	if isCmdShell(shell) {
+		if len(args) == 0 || looksLikePowerShellArgs(args) {
+			return []string{"/Q"}
+		}
+		return args
+	}
+	if len(args) == 0 {
+		return []string{"-NoLogo", "-NoProfile", "-NonInteractive"}
+	}
+	return args
+}
+
+func looksLikePowerShellArgs(args []string) bool {
+	for _, a := range args {
+		la := strings.ToLower(a)
+		if la == "-nologo" || la == "-noprofile" || la == "-noninteractive" {
+			return true
+		}
+	}
+	return false
+}
+
 // isCmdShell reports whether the shell executable is cmd.exe, which needs a
 // different command wrapper (%ERRORLEVEL% instead of $LASTEXITCODE).
 func isCmdShell(shell string) bool {
@@ -277,16 +328,38 @@ func (s *shellSession) spawn(cfg Config) error {
 	go s.pump(s.stdout, "stdout")
 	go s.pump(s.stderr, "stderr")
 
-	// Warm-up: let the shell initialize, force UTF-8 output encoding, and
-	// drain the banner/prompt/setup noise.
-	time.Sleep(700 * time.Millisecond)
+	// Warm-up: force UTF-8 output encoding and wait for an init marker so
+	// banner/prompt/setup echoes never leak into the first exec, even on slow PCs.
+	const initMarker = "__WR_READY__"
 	if s.isCmd {
-		_, _ = fmt.Fprint(s.stdin, "chcp 65001 > nul\n")
+		_, _ = fmt.Fprint(s.stdin, "chcp 65001 > nul\necho "+initMarker+"\n")
 	} else {
-		_, _ = fmt.Fprint(s.stdin, "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n")
+		_, _ = fmt.Fprint(s.stdin, "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n\""+initMarker+"\"\n")
 	}
-	s.drain(200 * time.Millisecond)
+	s.waitReady(initMarker, 10*time.Second)
 	return nil
+}
+
+// waitReady drains output until the shell outputs the exact initMarker line
+// (ignoring its echoed input line), or until timeout / shell death.
+func (s *shellSession) waitReady(initMarker string, timeout time.Duration) {
+	deadline := time.After(timeout)
+	for {
+		select {
+		case <-deadline:
+			return
+		case ol := <-s.lines:
+			if ol.line == "" && ol.err != nil {
+				return
+			}
+			t := strings.TrimSpace(ol.line)
+			if t == initMarker || (s.isCmd && !strings.Contains(t, "echo "+initMarker) && strings.HasSuffix(t, initMarker)) {
+				return
+			}
+		case <-s.killFlag:
+			return
+		}
+	}
 }
 
 // pump reads lines from one pipe and feeds the session channel until EOF.
@@ -389,6 +462,7 @@ type Server struct {
 	shellMu sync.Mutex // guards the shell pointer (start/restart/shutdown)
 	lnMu    sync.Mutex
 	ln      net.Listener
+	httpSrv *http.Server
 	logf    *log.Logger
 
 	authAttempts sync.Map // ip -> *attemptState
@@ -459,9 +533,15 @@ func (sv *Server) ensureShell() (*shellSession, error) {
 func (sv *Server) Shutdown() {
 	sv.lnMu.Lock()
 	ln := sv.ln
+	hs := sv.httpSrv
 	sv.lnMu.Unlock()
 	if ln != nil {
 		_ = ln.Close()
+	}
+	if hs != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = hs.Shutdown(ctx)
+		cancel()
 	}
 	sv.shellMu.Lock()
 	if sv.shell != nil {
@@ -486,7 +566,7 @@ func (sv *Server) ListenAndServe() error {
 	sv.lnMu.Lock()
 	sv.ln = ln
 	sv.lnMu.Unlock()
-	sv.logf.Printf("listening on %s", sv.cfg.Listen)
+	sv.logf.Printf("listening on %s (tcp)", sv.cfg.Listen)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -498,6 +578,175 @@ func (sv *Server) ListenAndServe() error {
 		}
 		go sv.handle(conn)
 	}
+}
+
+// ListenAndServeHTTP starts the optional HTTP API server on cfg.HTTPListen.
+func (sv *Server) ListenAndServeHTTP() error {
+	hs := &http.Server{
+		Addr:              sv.cfg.HTTPListen,
+		Handler:           sv.HTTPHandler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	sv.lnMu.Lock()
+	sv.httpSrv = hs
+	sv.lnMu.Unlock()
+	sv.logf.Printf("listening on http://%s (http)", sv.cfg.HTTPListen)
+	err := hs.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return fmt.Errorf("http listen %s: %w", sv.cfg.HTTPListen, err)
+}
+
+type httpExecResponse struct {
+	Type       string `json:"type"`
+	ExitCode   int    `json:"exit_code"`
+	DurationMS int64  `json:"duration_ms"`
+	Truncated  bool   `json:"truncated"`
+	Stdout     string `json:"stdout"`
+	Stderr     string `json:"stderr"`
+	CWD        string `json:"cwd"`
+}
+
+func writeHTTPJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func extractHTTPToken(r *http.Request) string {
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+			return strings.TrimSpace(auth[7:])
+		}
+	}
+	return strings.TrimSpace(r.Header.Get("X-WR-Token"))
+}
+
+// HTTPHandler returns the default-deny HTTP handler sharing the persistent
+// shell session with the TCP server. Only /health is public (no sensitive data).
+func (sv *Server) HTTPHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			if r.Method != http.MethodGet {
+				writeHTTPJSON(w, http.StatusMethodNotAllowed, errMsg{Type: "error", Error: "method not allowed"})
+				return
+			}
+			writeHTTPJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			return
+		}
+
+		remote, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			remote = r.RemoteAddr
+		}
+
+		if len(sv.cfg.AllowIPs) > 0 && !ipAllowed(sv.cfg.AllowIPs, remote) {
+			sv.logf.Printf("[%s] http rejected: ip not in allowlist", remote)
+			writeHTTPJSON(w, http.StatusForbidden, authFailed{Type: "auth_failed", Error: "ip not allowed"})
+			return
+		}
+
+		if sv.rateLimited(remote) {
+			sv.logf.Printf("[%s] http rejected: auth rate limit", remote)
+			writeHTTPJSON(w, http.StatusTooManyRequests, authFailed{Type: "auth_failed", Error: "too many auth attempts, try again later"})
+			return
+		}
+
+		tok := extractHTTPToken(r)
+		if tok == "" || !constantTimeEqual(tok, sv.cfg.Token) {
+			sv.noteAuthFailure(remote)
+			sv.logf.Printf("[%s] http rejected: bad token", remote)
+			writeHTTPJSON(w, http.StatusUnauthorized, authFailed{Type: "auth_failed", Error: "invalid token"})
+			return
+		}
+		sv.noteAuthSuccess(remote)
+
+		switch r.URL.Path {
+		case "/ping":
+			if r.Method != http.MethodGet {
+				writeHTTPJSON(w, http.StatusMethodNotAllowed, errMsg{Type: "error", Error: "method not allowed"})
+				return
+			}
+			writeHTTPJSON(w, http.StatusOK, pongMsg{Type: "pong"})
+
+		case "/info":
+			if r.Method != http.MethodGet {
+				writeHTTPJSON(w, http.StatusMethodNotAllowed, errMsg{Type: "error", Error: "method not allowed"})
+				return
+			}
+			sh := sv.currentShell()
+			writeHTTPJSON(w, http.StatusOK, infoMsg{
+				Type:      "info",
+				Shell:     sv.cfg.Shell,
+				PID:       shPID(sh),
+				CWD:       shCwd(sh),
+				UptimeSec: shUptime(sh),
+			})
+
+		case "/exec":
+			if r.Method != http.MethodPost {
+				writeHTTPJSON(w, http.StatusMethodNotAllowed, errMsg{Type: "error", Error: "method not allowed"})
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
+			var req request
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeHTTPJSON(w, http.StatusBadRequest, errMsg{Type: "error", Error: "invalid json body"})
+				return
+			}
+			var stdoutBuf, stderrBuf strings.Builder
+			res, execErr := sv.runExec(remote, req, func(stream, data string) {
+				if stream == "stderr" {
+					stderrBuf.WriteString(data)
+				} else {
+					stdoutBuf.WriteString(data)
+				}
+			})
+			if execErr != nil {
+				writeHTTPJSON(w, http.StatusInternalServerError, errMsg{Type: "error", Error: execErr.Error()})
+				return
+			}
+			sh := sv.currentShell()
+			writeHTTPJSON(w, http.StatusOK, httpExecResponse{
+				Type:       "result",
+				ExitCode:   res.ExitCode,
+				DurationMS: res.DurationMS,
+				Truncated:  res.Truncated,
+				Stdout:     stdoutBuf.String(),
+				Stderr:     stderrBuf.String(),
+				CWD:        shCwd(sh),
+			})
+
+		case "/kill":
+			if r.Method != http.MethodPost {
+				writeHTTPJSON(w, http.StatusMethodNotAllowed, errMsg{Type: "error", Error: "method not allowed"})
+				return
+			}
+			sv.logf.Printf("[%s] http kill requested", remote)
+			sh, err := sv.restartShell()
+			if err != nil {
+				sv.logf.Printf("[%s] shell restart failed: %v", remote, err)
+				writeHTTPJSON(w, http.StatusInternalServerError, errMsg{Type: "error", Error: "shell restart failed: " + err.Error()})
+				return
+			}
+			writeHTTPJSON(w, http.StatusOK, struct {
+				Type  string `json:"type"`
+				Shell string `json:"shell"`
+				PID   int    `json:"pid"`
+				CWD   string `json:"cwd"`
+			}{
+				Type:  "killed",
+				Shell: sv.cfg.Shell,
+				PID:   shPID(sh),
+				CWD:   shCwd(sh),
+			})
+
+		default:
+			writeHTTPJSON(w, http.StatusNotFound, errMsg{Type: "error", Error: "not found"})
+		}
+	})
 }
 
 func (sv *Server) handle(conn net.Conn) {
@@ -605,13 +854,27 @@ func (sv *Server) handle(conn net.Conn) {
 	}
 }
 
-// exec runs one command on the persistent shell, streaming chunks until the
-// completion marker is seen, the deadline expires, or the shell dies.
+// exec runs one command on the persistent shell over TCP, streaming chunks.
 func (sv *Server) exec(w *bufio.Writer, remote string, req request) {
+	res, err := sv.runExec(remote, req, func(stream, data string) {
+		writeJSONConn(w, chunkMsg{Type: "chunk", Stream: stream, Data: data})
+		w.Flush()
+	})
+	if err != nil {
+		writeJSONConn(w, errMsg{Type: "error", Error: err.Error()})
+		return
+	}
+	writeJSONConn(w, res)
+	w.Flush()
+}
+
+// runExec executes one command on the persistent shell and invokes onChunk for
+// every sanitized output line (stdout/stderr) until completion, timeout, or
+// shell death. Shared by both the TCP and HTTP transports.
+func (sv *Server) runExec(remote string, req request, onChunk func(stream, data string)) (resultMsg, error) {
 	sh, err := sv.ensureShell()
 	if err != nil {
-		writeJSONConn(w, errMsg{Type: "error", Error: "no shell session: " + err.Error()})
-		return
+		return resultMsg{}, fmt.Errorf("no shell session: %w", err)
 	}
 
 	timeout := time.Duration(req.Timeout) * time.Second
@@ -667,8 +930,7 @@ flush:
 	}
 
 	if _, err := fmt.Fprint(sh.stdin, wrapped); err != nil {
-		writeJSONConn(w, errMsg{Type: "error", Error: "write to shell: " + err.Error()})
-		return
+		return resultMsg{}, fmt.Errorf("write to shell: %w", err)
 	}
 
 	deadline := time.Now().Add(timeout)
@@ -716,8 +978,9 @@ loop:
 				}
 				totalBytes += len(clean)
 			}
-			writeJSONConn(w, chunkMsg{Type: "chunk", Stream: ol.stream, Data: clean})
-			w.Flush()
+			if onChunk != nil {
+				onChunk(ol.stream, clean)
+			}
 		case <-time.After(min(remaining, 200*time.Millisecond)):
 			// Re-check the deadline.
 		case <-sh.killFlag:
@@ -764,8 +1027,7 @@ loop:
 		result.ExitCode = -1
 	}
 	sv.logf.Printf("[%s] exec exit=%d dur=%dms truncated=%t timeout=%t", remote, result.ExitCode, durMS, truncated, timedOut)
-	writeJSONConn(w, result)
-	w.Flush()
+	return result, nil
 }
 
 // isPromptEcho reports whether trimmed is a shell-echoed input line, either
@@ -965,7 +1227,8 @@ func writeJSONConn(w *bufio.Writer, v any) {
 
 func main() {
 	dirFlag := flag.String("dir", "", "directory containing config.json (default: executable's directory)")
-	listenFlag := flag.String("listen", "", "override listen address (host:port)")
+	listenFlag := flag.String("listen", "", "override TCP listen address (host:port)")
+	httpListenFlag := flag.String("http-listen", "", "override HTTP listen address (host:port, or 'off' to disable)")
 	shellFlag := flag.String("shell", "", "override shell executable (pwsh, powershell, or cmd)")
 	showTokenFlag := flag.Bool("show-token", false, "print the full token on startup (always printed on first run)")
 	flag.Parse()
@@ -988,8 +1251,16 @@ func main() {
 	if *listenFlag != "" {
 		cfg.Listen = *listenFlag
 	}
+	if *httpListenFlag != "" {
+		if strings.EqualFold(*httpListenFlag, "off") {
+			cfg.HTTPListen = ""
+		} else {
+			cfg.HTTPListen = *httpListenFlag
+		}
+	}
 	if *shellFlag != "" {
 		cfg.Shell = *shellFlag
+		cfg.ShellArgs = defaultArgsForShell(cfg.Shell, nil)
 	}
 
 	// First run: generate the 256-bit token and persist it.
@@ -1022,6 +1293,17 @@ func main() {
 	}
 	logf := log.New(io.MultiWriter(logWriters...), "", log.LstdFlags)
 
+	// Resolve shell with fallback: pwsh -> powershell -> cmd.
+	if resolved, resolvedArgs, fellBack, err := resolveShell(cfg.Shell, cfg.ShellArgs); err != nil {
+		logf.Printf("shell resolve failed: %v", err)
+	} else {
+		if fellBack {
+			logf.Printf("shell %q not found in PATH, falling back to %q", cfg.Shell, resolved)
+		}
+		cfg.Shell = resolved
+		cfg.ShellArgs = resolvedArgs
+	}
+
 	sv := NewServer(cfg, logf)
 	if err := sv.StartShell(); err != nil {
 		logf.Printf("shell start failed: %v", err)
@@ -1035,7 +1317,12 @@ func main() {
 	fmt.Println("============================================================")
 	fmt.Println(" windowsRemote (wrserver)")
 	fmt.Println("============================================================")
-	fmt.Printf(" listen   : %s\n", cfg.Listen)
+	fmt.Printf(" tcp      : %s\n", cfg.Listen)
+	if cfg.HTTPListen != "" {
+		fmt.Printf(" http     : http://%s\n", cfg.HTTPListen)
+	} else {
+		fmt.Printf(" http     : disabled\n")
+	}
 	fmt.Printf(" shell    : %s %s\n", cfg.Shell, strings.Join(cfg.ShellArgs, " "))
 	fmt.Printf(" config   : %s\n", cfgPath)
 	fmt.Printf(" log      : %s\n", logFile)
@@ -1045,6 +1332,9 @@ func main() {
 	}
 	fmt.Println("------------------------------------------------------------")
 	fmt.Println(" Tunnel example (ngrok):  ngrok tcp " + portOf(cfg.Listen))
+	if cfg.HTTPListen != "" {
+		fmt.Println(" Tunnel example (HTTP) :  ngrok http " + portOf(cfg.HTTPListen))
+	}
 	fmt.Println("============================================================")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -1054,6 +1344,14 @@ func main() {
 		logf.Printf("shutting down...")
 		sv.Shutdown()
 	}()
+
+	if cfg.HTTPListen != "" {
+		go func() {
+			if err := sv.ListenAndServeHTTP(); err != nil {
+				logf.Printf("http server: %v", err)
+			}
+		}()
+	}
 
 	if err := sv.ListenAndServe(); err != nil {
 		logf.Fatalf("server: %v", err)

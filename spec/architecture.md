@@ -21,7 +21,7 @@ flowchart LR
 
 | Shell | Como ativar | Wrapper de conclusão |
 |---|---|---|
-| **PowerShell 7** (`pwsh`) | default | `$global:LASTEXITCODE = 0` + `$?`/`$LASTEXITCODE` + `"marker" + ":" + "$__wr" + ":" + (Get-Location).Path` |
+| **PowerShell 7** (`pwsh`) | default (fallback automático para `powershell` → `cmd`) | `$global:LASTEXITCODE = 0` + `$?`/`$LASTEXITCODE` + `"marker" + ":" + "$__wr" + ":" + (Get-Location).Path` |
 | **Windows PowerShell 5.1** (`powershell`) | `-shell powershell` | idem pwsh |
 | **cmd.exe** | `-shell cmd` | `echo marker:%ERRORLEVEL%:%CD%` |
 
@@ -68,7 +68,8 @@ então o filtro de eco é checado **antes** da detecção do marker.
 
 ```jsonc
 {
-  "listen": "127.0.0.1:9736",       // endereço de escuta
+  "listen": "127.0.0.1:9736",       // endereço de escuta TCP
+  "http_listen": "127.0.0.1:9737",  // endereço HTTP ("" desabilita)
   "token": "<gerado no 1º start>",  // vazio => gera e persiste
   "allow_ips": [],                  // vazio => qualquer IP (com token)
   "shell": "pwsh",                  // "pwsh", "powershell" ou "cmd"
@@ -78,7 +79,7 @@ então o filtro de eco é checado **antes** da detecção do marker.
 }
 ```
 
-Flags: `-dir` (pasta do config), `-listen` (override), `-shell` (override: `pwsh`, `powershell` ou `cmd`), `-show-token` (exibe token completo no startup).
+Flags: `-dir` (pasta do config), `-listen` (override TCP), `-http-listen` (override HTTP ou `off`), `-shell` (override: `pwsh`, `powershell` ou `cmd`), `-show-token` (exibe token completo no startup).
 
 ## Operação
 

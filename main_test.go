@@ -7,6 +7,8 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -296,5 +298,93 @@ func TestExecPowerShellFixes(t *testing.T) {
 	res, out = runExec("Write-Output 'sync-restart-ok'")
 	if res["exit_code"].(float64) != 0 || !strings.Contains(out, "sync-restart-ok") {
 		t.Fatalf("expected immediate exec after kill to succeed, res=%v out=%q", res, out)
+	}
+}
+
+func TestDefaultArgsForShell(t *testing.T) {
+	psArgs := []string{"-NoLogo", "-NoProfile", "-NonInteractive"}
+	if got := defaultArgsForShell("cmd", psArgs); len(got) != 1 || got[0] != "/Q" {
+		t.Fatalf("expected cmd to replace PS args with [/Q], got %v", got)
+	}
+	if got := defaultArgsForShell("powershell", nil); len(got) != 3 || got[0] != "-NoLogo" {
+		t.Fatalf("expected default PS args, got %v", got)
+	}
+	if _, _, _, err := resolveShell("nonexistent-shell-xyz", nil); err == nil {
+		t.Fatal("expected error for unknown shell")
+	}
+}
+
+func TestHTTPHandlerAuthAndExec(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Token = "http-secret-token"
+	cfg.Shell = "pwsh"
+	if resolved, args, _, err := resolveShell(cfg.Shell, cfg.ShellArgs); err == nil {
+		cfg.Shell = resolved
+		cfg.ShellArgs = args
+	}
+
+	sv := NewServer(cfg, log.New(io.Discard, "", 0))
+	if err := sv.StartShell(); err != nil {
+		t.Skipf("shell unavailable: %v", err)
+	}
+	defer sv.Shutdown()
+
+	h := sv.HTTPHandler()
+
+	// 1. /health is public and exposes no sensitive info.
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("unexpected /health response: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Protected routes return 401 when unauthenticated.
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/ping"},
+		{http.MethodGet, "/info"},
+		{http.MethodPost, "/exec"},
+		{http.MethodPost, "/kill"},
+	} {
+		req = httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for %s %s without token, got %d", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// 3. Bearer token works on /ping and /info.
+	req = httptest.NewRequest(http.MethodGet, "/ping", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"pong"`) {
+		t.Fatalf("unexpected /ping response: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. X-WR-Token header works on /exec.
+	req = httptest.NewRequest(http.MethodPost, "/exec", strings.NewReader(`{"cmd":"Write-Output 'hello-http'","timeout":15}`))
+	req.Header.Set("X-WR-Token", cfg.Token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from /exec, got %d %s", rec.Code, rec.Body.String())
+	}
+	var res httpExecResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("invalid json from /exec: %v (%s)", err, rec.Body.String())
+	}
+	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "hello-http") || res.CWD == "" {
+		t.Fatalf("unexpected /exec result: %+v", res)
+	}
+
+	// 5. Wrong HTTP method on /exec returns 405 after auth.
+	req = httptest.NewRequest(http.MethodGet, "/exec", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET /exec, got %d", rec.Code)
 	}
 }

@@ -94,6 +94,22 @@ descartadas antes do primeiro chunk real.
 > `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false)`
 > (PowerShell) ou `chcp 65001 > nul` (`cmd.exe`).
 
+## API HTTP (opcional, padrão `127.0.0.1:9737`)
+
+Compartilha a mesma sessão de shell persistente do servidor TCP (`runExec`).
+Desabilite com `"http_listen": ""` ou `-http-listen off`.
+
+- Autenticação (fail-closed): `Authorization: Bearer <token>` ou `X-WR-Token: <token>`.
+- Aplica `allow_ips`, rate-limit (10 falhas / 60s por IP) e limite de body de 1 MiB.
+
+| Método | Rota | Auth | Resposta |
+|---|---|---|---|
+| `GET` | `/health` | não | `{"ok":true}` |
+| `GET` | `/ping` | sim | `{"type":"pong"}` |
+| `GET` | `/info` | sim | `{"type":"info","shell":"...","pid":123,"cwd":"...","uptime_sec":42}` |
+| `POST` | `/exec` | sim | `{"type":"result","exit_code":0,"duration_ms":12,"truncated":false,"stdout":"...","stderr":"...","cwd":"..."}` |
+| `POST` | `/kill` | sim | `{"type":"killed","shell":"...","pid":456,"cwd":"..."}` |
+
 ## Exemplo de sessão (Python)
 
 ```python

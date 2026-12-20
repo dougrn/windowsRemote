@@ -1,5 +1,6 @@
 {
   "listen": "127.0.0.1:9736",
+  "http_listen": "127.0.0.1:9737",
   "token": "",
   "allow_ips": [],
   "shell": "pwsh",

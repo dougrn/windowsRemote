@@ -49,7 +49,8 @@ flowchart LR
 
 ## Principais recursos
 
-- **Multi-shell**: suporte a PowerShell 7 (`pwsh`), Windows PowerShell 5.1 (`powershell`) e `cmd.exe` (`cmd`).
+- **Multi-shell com fallback automático**: suporte a PowerShell 7 (`pwsh`), Windows PowerShell 5.1 (`powershell`) e `cmd.exe` (`cmd`), com fallback `pwsh` → `powershell` → `cmd` se o executável não estiver no `PATH`.
+- **TCP + HTTP na mesma sessão**: além do protocolo JSONL sobre TCP (`127.0.0.1:9736`), expõe uma API HTTP opcional (`127.0.0.1:9737`) compartilhando o mesmo shell persistente.
 - **Streaming em tempo real**: saída `stdout` e `stderr` entregue linha a linha via chunks JSON.
 - **Estado persistente**: `cwd`, variáveis de ambiente e sessão permanecem ativos entre comandos e reconexões.
 - **Rastreamento de `cwd` e `exit_code`**: cada comando retorna o código de saída real (incluindo correção de `$LASTEXITCODE` no PowerShell) e atualiza o diretório atual reportado por `info` e `auth_ok`.
@@ -131,7 +132,8 @@ ssh -R 9736:127.0.0.1:9736 usuario@seu-servidor
 | Flag | Padrão | Descrição |
 |---|---|---|
 | `-dir` | pasta do executável | Diretório onde fica `config.json` |
-| `-listen` | `config.json` | Sobrescreve o endereço `host:port` |
+| `-listen` | `config.json` | Sobrescreve o endereço TCP `host:port` |
+| `-http-listen` | `config.json` | Sobrescreve o endereço HTTP `host:port` (ou `off` para desabilitar) |
 | `-shell` | `config.json` | Sobrescreve o executável (`pwsh`, `powershell` ou `cmd`) |
 | `-show-token` | `false` | Exibe o token completo no console ao iniciar |
 
@@ -157,6 +159,7 @@ Copie [config.example.json](config.example.json) para `config.json` ou deixe o s
 ```json
 {
   "listen": "127.0.0.1:9736",
+  "http_listen": "127.0.0.1:9737",
   "token": "",
   "allow_ips": [],
   "shell": "pwsh",
@@ -173,6 +176,7 @@ Copie [config.example.json](config.example.json) para `config.json` ou deixe o s
 | Campo | Padrão | Descrição |
 |---|---|---|
 | `listen` | `"127.0.0.1:9736"` | Endereço TCP de escuta |
+| `http_listen` | `"127.0.0.1:9737"` | Endereço HTTP da API (`""` ou `-http-listen off` desabilita) |
 | `token` | `""` (auto-gerado) | Token hex de 256 bits; se vazio, é gerado e salvo |
 | `allow_ips` | `[]` | Lista opcional de IPs exatos ou CIDRs permitidos (ex.: `["127.0.0.1", "10.0.0.0/8"]`) |
 | `shell` | `"pwsh"` | Executável do shell (`pwsh`, `powershell` ou `cmd`) |
@@ -290,6 +294,27 @@ $writer.WriteLine((@{ type = "ping" } | ConvertTo-Json -Compress))
 $reader.ReadLine()
 
 $client.Close()
+```
+
+### API HTTP (`curl` / `Invoke-RestMethod`)
+
+Todas as rotas exceto `GET /health` exigem o token em `Authorization: Bearer <token>` ou `X-WR-Token: <token>`:
+
+```bash
+# Health check público (sem dados internos)
+curl http://127.0.0.1:9737/health
+
+# Info da sessão
+curl -H "Authorization: Bearer SEU_TOKEN" http://127.0.0.1:9737/info
+
+# Executar comando
+curl -X POST http://127.0.0.1:9737/exec \
+  -H "Authorization: Bearer SEU_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"cmd":"Get-Date","timeout":30}'
+
+# Reiniciar o shell de forma síncrona
+curl -X POST -H "Authorization: Bearer SEU_TOKEN" http://127.0.0.1:9737/kill
 ```
 
 ### Teste rápido via `ncat`
